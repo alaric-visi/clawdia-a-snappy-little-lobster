@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Clawdia, a snappy little cartoon lobster, in an interactive 3D aquarium.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦞</text></svg>">
+<title>Clawdia the Lobster</title>
+</head>
+<body>
+<div id="stage">
+  <div class="vignette" aria-hidden="true"></div>
+  <header class="title">
+    <h1>Clawdia</h1>
+    <p>A snappy little lobster</p>
+  </header>
+  <div class="bar" id="bar">
+    <p class="hint" id="hint">Tap Clawdia to make her snap, or tap the water to drop food.</p>
+    <div class="actions">
+      <button class="btn" id="feedBtn" type="button">Drop food</button>
+      <button class="btn primary" id="snapBtn" type="button">Snap claws</button>
+    </div>
+  </div>
+</div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
