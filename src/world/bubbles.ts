@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import bubbleFrag from '../shaders/bubble.frag.glsl?raw';
 import bubbleVert from '../shaders/bubble.vert.glsl?raw';
-import { TAU, smoothstep } from '../util/math';
+import { TAU, lerp, smoothstep } from '../util/math';
 import { rand, rr } from '../util/random';
 
-const MAX_BUBBLES = 220;
+const MAX_BUBBLES = 320;
 /** Bubbles fade out as they near this height. */
 const SURFACE_Y = 7.5;
+/** Bubbles smaller than this stop quickly in the water and soon dissolve. */
+const TINY = 0.03;
 
 interface Bubble {
   on: boolean;
@@ -67,7 +69,7 @@ export class Bubbles {
       b.v.set(vx, vy, vz);
       b.size = size;
       b.age = 0;
-      b.life = rr(5, 9);
+      b.life = size < TINY ? rr(1.1, 2.4) : rr(5, 9);
       b.ph = rand() * TAU;
       this.cursor = (i + 1) % MAX_BUBBLES;
       return;
@@ -83,9 +85,12 @@ export class Bubbles {
         continue;
       }
       b.age += dt;
-      b.v.y = Math.min(b.v.y + 1.1 * dt, 0.75 + b.size * 3);
-      b.v.x *= Math.exp(-1.5 * dt);
-      b.v.z *= Math.exp(-1.5 * dt);
+      const tiny = b.size < TINY;
+      const slowing = Math.exp(-(tiny ? 5.5 : 1.5) * dt);
+      const riseSpeed = 0.75 + b.size * 3;
+      b.v.y = tiny ? lerp(riseSpeed, b.v.y, slowing) : Math.min(b.v.y + 1.1 * dt, riseSpeed);
+      b.v.x *= slowing;
+      b.v.z *= slowing;
       b.p.x += (b.v.x + Math.sin(b.age * 7 + b.ph) * 0.12) * dt;
       b.p.y += b.v.y * dt;
       b.p.z += (b.v.z + Math.cos(b.age * 6 + b.ph) * 0.08) * dt;

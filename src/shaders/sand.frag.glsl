@@ -1,70 +1,52 @@
-uniform float uTime;
+// waterLight() is prepended from waterLight.glsl (see src/world/sand.ts).
+#include <common>
+#include <fog_pars_fragment>
+#include <lights_pars_begin>
+#include <shadowmap_pars_fragment>
+#include <shadowmask_pars_fragment>
 uniform vec3 uSand;
 uniform vec3 uSandDark;
-uniform vec3 uCaustic;
-uniform float uCausticStrength;
-uniform vec4 uShadow;      // xy: centre on the sand (x, z), z: strength, w: radius
+uniform sampler2D uGrain;     // the rock detail texture; b holds smooth noise
+uniform sampler2D uGround;    // soft shade where rocks meet the sand
+uniform vec4 uGroundArea;     // xy: corner, zw: 1 / size of the area uGround covers
+uniform vec4 uShadow;         // xy: centre on the sand (x, z), z: strength, w: radius
 uniform vec3 uLightDir;
-uniform vec2 uFade;        // view depth where the sand fades out
-uniform vec2 uDetail;      // view depth where grain and caustics fade out
+uniform vec2 uFade;           // view depth where the sand fades out
+uniform vec2 uDetail;         // view depth where grain and ripples fade out
 varying vec3 vWorld;
 varying vec3 vN;
 varying float vDepth;
-#include <fog_pars_fragment>
 
 float hash1(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
-
-vec2 hash2(vec2 p) {
-  p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
-  return fract(sin(p) * 43758.5453);
-}
-
-float vnoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash1(i), hash1(i + vec2(1.0, 0.0)), u.x),
-             mix(hash1(i + vec2(0.0, 1.0)), hash1(i + vec2(1.0, 1.0)), u.x), u.y);
-}
-
-// Bright web along Voronoi cell borders, with drifting cell centres.
-float caustic(vec2 p, float t) {
-  vec2 ip = floor(p);
-  vec2 fp = fract(p);
-  float d1 = 8.0;
-  float d2 = 8.0;
-  for (int j = -1; j <= 1; j++) {
-    for (int i = -1; i <= 1; i++) {
-      vec2 g = vec2(float(i), float(j));
-      vec2 o = hash2(ip + g);
-      o = 0.5 + 0.42 * sin(t + 6.2831 * o);
-      vec2 r = g + o - fp;
-      float d = dot(r, r);
-      if (d < d1) { d2 = d1; d1 = d; }
-      else if (d < d2) { d2 = d; }
-    }
-  }
-  float edge = sqrt(d2) - sqrt(d1);
-  return pow(1.0 - smoothstep(0.0, 0.09, edge), 2.5);
-}
 
 void main() {
   vec2 p = vWorld.xz;
   float detail = 1.0 - smoothstep(uDetail.x, uDetail.y, vDepth);
-  float n = vnoise(p * 0.55) * 0.65 + vnoise(p * 2.1 + 7.0) * 0.35;
-  vec3 col = mix(uSandDark, uSand, n);
-  col *= 1.0 + (hash1(floor(p * 70.0)) - 0.5) * 0.1 * detail;
-  float diff = max(dot(normalize(vN), uLightDir), 0.0);
-  col *= 0.7 + 0.4 * diff;
-  float t = uTime;
-  vec2 q = p + 0.45 * vec2(vnoise(p * 0.8 + t * 0.12), vnoise(p * 0.8 + 5.3 - t * 0.1));
-  float c = caustic(q * 1.5 + vec2(t * 0.05, t * 0.03), t * 0.75);
-  c = max(c * 0.75, caustic(q * 2.2 + vec2(3.7, 1.2) - vec2(t * 0.04, -t * 0.025), -t * 0.6) * 0.55);
-  c *= detail;
-  float sd = length(p - uShadow.xy);
-  float sh = uShadow.z * (1.0 - smoothstep(0.0, uShadow.w, sd));
-  col += uCaustic * c * uCausticStrength * (1.0 - sh);
-  col *= 1.0 - sh * 0.6;
+  vec4 broad = texture2D(uGrain, p * 0.07);
+  vec4 fine = texture2D(uGrain, p * 0.55 + 0.3);
+
+  // Wind-like ripples: a warped wave, gentle on one side and steep on the other.
+  vec2 across = normalize(vec2(0.35, 1.0));
+  float phase = dot(p, across) * 15.0 + broad.b * 16.0 + fine.b * 1.6;
+  float patches = smoothstep(0.38, 0.62, texture2D(uGrain, p * 0.045 + 0.6).b);
+  float ripple = detail * mix(0.25, 1.0, patches);
+  float crest = sin(phase + 0.45 * sin(phase));
+  vec3 n = normalize(vN);
+  n = normalize(n - vec3(across.x, 0.0, across.y) * cos(phase + 0.45 * sin(phase)) * 0.17 * ripple
+                  - vec3(fine.r - 0.5, 0.0, fine.g - 0.5) * 0.5 * detail);
+
+  vec3 col = mix(uSandDark, uSand, clamp(broad.b * 0.75 + fine.b * 0.45 + crest * 0.13 * ripple - 0.1, 0.0, 1.0));
+  col *= 1.0 + (hash1(floor(p * 130.0)) - 0.5) * 0.13 * detail * detail;
+  col *= 0.62 + 0.48 * max(dot(n, uLightDir), 0.0);
+
+  // Clawdia's real shadow, plus a soft pool of shade that tightens as she nears the sand.
+  float blocked = 1.0 - getShadowMask();
+  float pool = uShadow.z * (1.0 - smoothstep(0.0, uShadow.w, length(p - uShadow.xy)));
+  float shade = clamp(blocked * 0.42 + pool * 0.45, 0.0, 0.6);
+  float contact = texture2D(uGround, (p - uGroundArea.xy) * uGroundArea.zw).r;
+
+  col += col * waterLight(vWorld, n) * 1.9 * (1.0 - shade * 1.5);
+  col *= (1.0 - shade) * (1.0 - 0.6 * contact);
   gl_FragColor = vec4(col, 1.0);
   #include <fog_fragment>
   gl_FragColor.a = 1.0 - smoothstep(uFade.x, uFade.y, vDepth);

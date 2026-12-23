@@ -1,131 +1,161 @@
 import * as THREE from 'three';
-import { TAU, smoothstep } from '../util/math';
-import { rand, rr } from '../util/random';
+import { TAU, clamp, smoothstep } from '../util/math';
+import { tileCells, tileFbm } from '../util/noise';
+import { createRandom } from '../util/random';
 
-const makeCanvas = (width: number, height: number): HTMLCanvasElement => {
-  const c = document.createElement('canvas');
-  c.width = width;
-  c.height = height;
-  return c;
-};
+const byte = (v: number): number => Math.round(clamp(v, 0, 1) * 255);
 
-const context2d = (canvas: HTMLCanvasElement): CanvasRenderingContext2D => {
-  const g = canvas.getContext('2d');
-  if (!g) throw new Error('2D canvas is not available');
-  return g;
-};
-
-/** Direction for a point on THREE.SphereGeometry's equirectangular UVs (u = 0.25 is the +z "front"). */
-const uvToDir = (u: number, v: number): THREE.Vector3 => {
-  const th = v * Math.PI;
-  const ph = u * TAU;
-  return new THREE.Vector3(-Math.cos(ph) * Math.sin(th), Math.cos(th), Math.sin(ph) * Math.sin(th));
-};
-
-export interface ShellTextures {
-  /** Colour map. */
-  map: THREE.CanvasTexture;
-  /** White speckles that glow at night (used as an emissive map). */
-  glow: THREE.CanvasTexture;
+/** A repeating, mipmapped texture made from raw bytes. */
+function tilingTexture(data: Uint8Array<ArrayBuffer>, size: number, format: THREE.PixelFormat): THREE.DataTexture {
+  const texture = new THREE.DataTexture(data, size, size, format);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.generateMipmaps = true;
+  texture.needsUpdate = true;
+  return texture;
 }
 
-/** Mottled lobster shell: deep crimson back fading to a pale belly, plus glowing speckles. */
-export function paintShell(anisotropy: number): ShellTextures {
-  const W = 1024;
-  const H = 512;
-  const cMap = makeCanvas(W, H);
-  const cGlow = makeCanvas(W, H);
-  const g = context2d(cMap);
-  const gg = context2d(cGlow);
+/** What a detail texture holds at one point of its unit tile. */
+interface DetailSample {
+  /** Bump height; only its slope is stored. */
+  height: number;
+  mottle: number;
+  pattern: number;
+}
 
-  const grad = g.createLinearGradient(0, 0, 0, H);
-  const stops: [number, string][] = [
-    [0, '#5d160c'], [0.16, '#84260f'], [0.32, '#b03c1b'], [0.46, '#d0612c'],
-    [0.58, '#e79a55'], [0.72, '#f3c58c'], [1, '#fce4bd'],
-  ];
-  for (const [offset, colour] of stops) grad.addColorStop(offset, colour);
-  g.fillStyle = grad;
-  g.fillRect(0, 0, W, H);
-  gg.fillStyle = '#000';
-  gg.fillRect(0, 0, W, H);
-
-  // dark mottling over the back
-  for (let i = 0; i < 1100; i++) {
-    const u = rand();
-    const v = Math.pow(rand(), 1.3) * 0.7;
-    const s = Math.max(Math.sin(v * Math.PI), 0.12);
-    const r = rr(2, 10);
-    g.fillStyle = `rgba(74,18,10,${rr(0.03, 0.11).toFixed(3)})`;
-    g.beginPath();
-    g.ellipse(u * W, v * H, r / s, r, 0, 0, TAU);
-    g.fill();
-  }
-
-  // pale freckles
-  for (let i = 0; i < 900; i++) {
-    const u = rand();
-    const v = Math.pow(rand(), 1.2) * 0.58;
-    const s = Math.max(Math.sin(v * Math.PI), 0.12);
-    const r = rr(0.8, 3);
-    g.fillStyle = `rgba(255,216,164,${rr(0.04, 0.16).toFixed(3)})`;
-    g.beginPath();
-    g.ellipse(u * W, v * H, r / s, r, 0, 0, TAU);
-    g.fill();
-  }
-
-  // bioluminescent speckles for night mode, spaced so they never touch on the sphere
-  const spots: { u: number; v: number; a: number; d: THREE.Vector3 }[] = [];
-  for (let tries = 0; spots.length < 70 && tries < 5000; tries++) {
-    const u = rand();
-    const v = rr(0.06, 0.55);
-    const a = rr(0.03, 0.062);
-    const d = uvToDir(u, v);
-    if (spots.some((s) => d.angleTo(s.d) < a + s.a + 0.06)) continue;
-    spots.push({ u, v, a, d });
-  }
-  for (const s of spots) {
-    const ry = (s.a * H) / Math.PI;
-    const rx = ry / Math.max(Math.sin(s.v * Math.PI), 0.12); // undo the equirectangular squash
-    for (const off of [-W, 0, W]) {
-      const x = s.u * W + off;
-      const y = s.v * H;
-      if (x + rx < 0 || x - rx > W) continue;
-      g.fillStyle = 'rgba(255,236,196,0.7)';
-      g.beginPath();
-      g.ellipse(x, y, rx, ry, 0, 0, TAU);
-      g.fill();
-      gg.fillStyle = '#ffffff';
-      gg.beginPath();
-      gg.ellipse(x, y, rx * 0.8, ry * 0.8, 0, 0, TAU);
-      gg.fill();
+/** Packs bumps and pigment into one RGBA texture; see shaders/detail.glsl for the channels. */
+function paintDetail(size: number, slopeScale: number, sample: (u: number, v: number) => DetailSample): THREE.DataTexture {
+  const heights = new Float32Array(size * size);
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0, i = 0; y < size; y++) {
+    for (let x = 0; x < size; x++, i++) {
+      const s = sample(x / size, y / size);
+      heights[i] = s.height;
+      data[i * 4 + 2] = byte(s.mottle);
+      data[i * 4 + 3] = byte(s.pattern);
     }
   }
+  const at = (x: number, y: number): number => heights[((y + size) % size) * size + ((x + size) % size)];
+  for (let y = 0, i = 0; y < size; y++) {
+    for (let x = 0; x < size; x++, i += 4) {
+      data[i] = byte(0.5 + (at(x + 1, y) - at(x - 1, y)) * slopeScale);
+      data[i + 1] = byte(0.5 + (at(x, y + 1) - at(x, y - 1)) * slopeScale);
+    }
+  }
+  return tilingTexture(data, size, THREE.RGBAFormat);
+}
 
-  const map = new THREE.CanvasTexture(cMap);
-  const glow = new THREE.CanvasTexture(cGlow);
-  map.anisotropy = glow.anisotropy = anisotropy;
-  return { map, glow };
+/** Round freckles scattered over a unit tile without touching each other. */
+function scatterFreckles(count: number): { x: number; y: number; r: number }[] {
+  const { rand, rr } = createRandom(77);
+  const freckles: { x: number; y: number; r: number }[] = [];
+  const gap = (a: number, b: number): number => Math.abs(a - b - Math.round(a - b));
+  for (let tries = 0; freckles.length < count && tries < 4000; tries++) {
+    const f = { x: rand(), y: rand(), r: rr(0.011, 0.034) };
+    if (freckles.every((o) => Math.hypot(gap(f.x, o.x), gap(f.y, o.y)) > f.r + o.r + 0.03)) freckles.push(f);
+  }
+  return freckles;
+}
+
+/** Lobster shell: pores and pimples, blotchy pigment, and freckles that glow at night. */
+export function paintShellDetail(): THREE.DataTexture {
+  const freckles = scatterFreckles(46);
+  return paintDetail(512, 9, (u, v) => {
+    let freckle = 0;
+    for (const f of freckles) {
+      const dx = u - f.x - Math.round(u - f.x);
+      const dy = v - f.y - Math.round(v - f.y);
+      const d2 = dx * dx + dy * dy;
+      if (d2 < f.r * f.r * 1.5) freckle = Math.max(freckle, 1 - smoothstep(0.72, 1.12, Math.sqrt(d2) / f.r));
+    }
+    const pore = smoothstep(0.34, 0.05, tileCells(u, v, 26, 11));
+    const pimple = smoothstep(0.4, 0.0, tileCells(u, v, 11, 31));
+    const blotch = tileFbm(u, v, 5, 4, 3);
+    return {
+      height: pimple * 0.1 - pore * 0.05 + blotch * 0.12 + freckle * 0.05,
+      mottle: smoothstep(0.25, 0.75, blotch) * (1 - pore * 0.35),
+      pattern: freckle,
+    };
+  });
+}
+
+/** Weathered rock and coral: cracks, pits and speckled colour. */
+export function paintRockDetail(): THREE.DataTexture {
+  return paintDetail(256, 5, (u, v) => {
+    const rough = tileFbm(u, v, 4, 5, 51);
+    const crack = smoothstep(0.022, 0, Math.abs(tileFbm(u, v, 3, 5, 87) - 0.5));
+    // Pits only where the rock is already worn, so they never form a regular pattern.
+    const worn = smoothstep(0.5, 0.66, tileFbm(u, v, 4, 2, 19));
+    const pit = smoothstep(0.3, 0.05, tileCells(u, v, 30, 71)) * worn;
+    return { height: rough * 0.6 - crack * 0.06 - pit * 0.05, mottle: smoothstep(0.25, 0.75, rough), pattern: Math.max(crack, pit) };
+  });
+}
+
+/**
+ * Real caustics, baked once. A grid of light rays is bent by a rippled water
+ * surface and counted where it lands, so rays pile up into the bright web.
+ */
+export function paintCaustics(size = 512): THREE.DataTexture {
+  const { rand, rr } = createRandom(909);
+  // Whole numbers of waves across the tile, so it repeats without a seam.
+  const waves = Array.from({ length: 22 }, () => {
+    const angle = rand() * TAU;
+    const n = rr(1.5, 6.5);
+    const kx = Math.round(Math.cos(angle) * n);
+    const ky = Math.round(Math.sin(angle) * n);
+    return { kx, ky, phase: rand() * TAU, bend: 0.0135 / Math.pow(Math.max(1, Math.hypot(kx, ky)), 0.9) };
+  });
+  // Each wave's slope along one axis only needs its own phase, so tabulate sine over the grid.
+  const rays = size * 2;
+  const hits = new Float32Array(size * size);
+  const sine = new Float32Array(rays);
+  for (let i = 0; i < rays; i++) sine[i] = Math.sin((i / rays) * TAU);
+  const offsets = waves.map((w) => Math.floor((w.phase / TAU) * rays));
+  const mask = rays - 1;
+  for (let j = 0; j < rays; j++) {
+    for (let i = 0; i < rays; i++) {
+      let dx = 0;
+      let dy = 0;
+      for (let k = 0; k < waves.length; k++) {
+        const w = waves[k];
+        const s = sine[(w.kx * i + w.ky * j + offsets[k]) & mask] * w.bend;
+        dx += s * w.kx;
+        dy += s * w.ky;
+      }
+      const x = Math.floor((i / rays + dx * 0.32) * size) & (size - 1);
+      const y = Math.floor((j / rays + dy * 0.32) * size) & (size - 1);
+      hits[y * size + x] += 0.25;
+    }
+  }
+  const data = new Uint8Array(size * size);
+  const at = (x: number, y: number): number => hits[(y & (size - 1)) * size + (x & (size - 1))];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const soft =
+        (at(x, y) * 4 + (at(x + 1, y) + at(x - 1, y) + at(x, y + 1) + at(x, y - 1)) * 2 +
+          at(x + 1, y + 1) + at(x - 1, y - 1) + at(x + 1, y - 1) + at(x - 1, y + 1)) / 16;
+      data[y * size + x] = byte(Math.max(0, soft - 0.55) * 0.3);
+    }
+  }
+  return tilingTexture(data, size, THREE.RedFormat);
 }
 
 /** Soft vertical beam used for the sun rays. */
-export function paintRay(): THREE.CanvasTexture {
+export function paintRay(): THREE.DataTexture {
   const W = 64;
   const H = 256;
-  const c = makeCanvas(W, H);
-  const g = context2d(c);
-  const img = g.createImageData(W, H);
-  const d = img.data;
+  const data = new Uint8Array(W * H * 4).fill(255);
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const u = ((x + 0.5) / W) * 2 - 1;
-      const v = (y + 0.5) / H;
+      const depth = 1 - (y + 0.5) / H; // rows run bottom to top
       const profile = Math.exp(-u * u * 4.5) * (1 - smoothstep(0.85, 1, Math.abs(u)));
-      const falloff = Math.pow(1 - v, 1.6) * smoothstep(0, 0.08, v);
-      const i = (y * W + x) * 4;
-      d[i] = d[i + 1] = d[i + 2] = 255;
-      d[i + 3] = Math.round(255 * profile * falloff);
+      data[(y * W + x) * 4 + 3] = byte(profile * Math.pow(1 - depth, 1.6) * smoothstep(0, 0.08, depth));
     }
   }
-  g.putImageData(img, 0, 0);
-  return new THREE.CanvasTexture(c);
+  const texture = new THREE.DataTexture(data, W, H);
+  texture.magFilter = texture.minFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  return texture;
 }
